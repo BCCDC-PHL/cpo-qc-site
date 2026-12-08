@@ -1,20 +1,19 @@
 (ns cpo-qc.core
   (:require-macros [cljs.core.async.macros :refer [go]])
   (:require [clojure.set]
-            [reagent.core :as r] 
-            [reagent.dom :as rdom]
-            [reagent.dom.server]
+            [reagent.core :as r]
+            [reagent.dom.client :as rdomc]
+            [ag-grid-community :as ag-grid-community]
+            [ag-charts-community :as ag-charts-community]
             [cljs-http.client :as http]
             [cljs.core.async :refer [<!]]
-            [ag-grid-react :as ag-grid]
-            [ag-charts-react :as ag-chart]
-            [cljs.pprint :refer [pprint]]))
+            [ag-grid-react :as ag-grid]))
 
 
 (defonce db (r/atom {}))
 
 
-(def app-version "v0.1.2")
+(def app-version "v0.2.0")
 
 
 (defn in? 
@@ -377,7 +376,7 @@
                                 :floatingFilter true}]]]))
 
 
-(defn root
+(defn app
   "Root component."
   []
   [:div {:style {:display "grid"
@@ -405,23 +404,36 @@
                   :gap "4px"}}
      [plasmid-qc-table]]]])
 
-(defn render []
-  (rdom/render [root] (js/document.getElementById "app")))
+;;
 
-(defn re-render []
-  (js/console.log "re-rendering")
+(defonce root
+  (when (exists? js/document)
+    (rdomc/create-root (.getElementById js/document "app"))))
+
+(defn render
+  "Render the app into the root app div."
+  []
+  (rdomc/render root [app]))
+
+(defn ^:dev/after-load re-render
+  "Hot-reload hook called by shadow-cljs after code changes.
+  Re-renders from root so that new component definitions take effect.
+  State is preserved because it lives in `defonce` app state db atom."
+  []
   (render))
 
-(defn main []
+(defn ^:export init
+  "Exported entry point called by shadow-cljs on page load."
+  []
+  (.registerModules ag-grid-community/ModuleRegistry #js [ag-grid-community/AllCommunityModule])
+  (.registerModules ag-charts-community/ModuleRegistry #js [ag-charts-community/AllCommunityModule])
   (load-qc-thresholds)
   (load-mlst-scheme-species-name-lookup)
   (load-sequencing-runs)
   (render))
 
-(defn ^:export init []
-  (js/console.log "initializing")
-  (set! (.-onload js/window) main))
 
 (comment
 
   )
+
