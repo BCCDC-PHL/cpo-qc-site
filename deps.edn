@@ -1,11 +1,11 @@
-{:paths
- ["src" "resources"]
- :deps
- {org.clojure/clojurescript {:mvn/version "1.11.60"}
-  org.clojure/core.async {:mvn/version "1.6.681"}
-  cljs-http/cljs-http {:mvn/version "0.1.48"}
-  reagent/reagent {:mvn/version "1.2.0"
-                   :exclusion [cljsjs/react cljsjs/react-dom]}}
- :aliases
- {:dev {:extra-deps {thheller/shadow-cljs {:mvn/version "2.26.6"}}
-        :extra-paths ["dev"]}}}
+{:paths ["src/main" "resources"]
+ :deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
+        org.clojure/core.async {:mvn/version "1.6.681"}
+        reagent/reagent {:mvn/version "2.0.1"
+                         :exclusions [cljsjs/react cljsjs/react-dom]}}
+ :aliases {:dev {:extra-paths ["src/dev"]
+                 :extra-deps {thheller/shadow-cljs {:mvn/version "3.5.15"}
+                              binaryage/devtools {:mvn/version "1.0.7"}
+                              djblue/portal {:mvn/version "0.65.0"}}}
+           :test {:extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}}
+                  :extra-paths ["src/test"]}}}

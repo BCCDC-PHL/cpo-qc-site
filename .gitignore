@@ -4,8 +4,10 @@
 .calva
 .clj-kondo
 .lsp
+.portal
 target
 node_modules
+resources/public/css/ag-*.css
 resources/public/data
 resources/public/js
 scripts/copy_data.sh

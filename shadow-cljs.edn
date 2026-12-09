@@ -1,11 +1,14 @@
 {:deps {:aliases [:dev]}
  :http {:port 9630}
  :dev-http {9500 "resources/public"}
- :builds {:app {:target :browser
+ :builds {:test {:target :node-test
+                 :output-to "target/test/test.js"
+                 :ns-regexp "-test$"
+                 :autorun true}
+          :app {:target :browser
                 :output-dir "resources/public/js"
                 :asset-path "/js"
                 :modules {:main
                           {:init-fn cpo-qc.core/init}}
-                :devtools {:after-load cpo-qc.core/re-render}
                 :build-hooks [(shadow.cljs.build-report/hook {:output-to "build-reports/cpo-qc-shadow-build-report.html"})]
                 :release {:compiler-options {:optimizations :advanced}}}}}
