@@ -46,6 +46,21 @@
   [x]
   (and (sequential? x) (every? map? x)))
 
+(defn nested-records?
+  "True if `x` is a list of lists, e.g. [[{...} {...}]]."
+  [x]
+  (and (sequential? x) (seq x) (every? sequential? x)))
+
+(defn unnest-records
+  "TEMPORARY WORKAROUND: the backend currently writes plasmid QC files as a
+  list wrapped in a list, [[{...} {...}]]. Flatten one level so they read
+  as [{...} {...}]. Flat lists are returned unchanged, so this keeps
+  working once the backend is fixed, and can be removed after that."
+  [x]
+  (if (nested-records? x)
+    (vec (apply concat x))
+    x))
+
 (defn sequencing-runs?
   [x]
   (and (records? x) (every? :run_id x)))
@@ -96,10 +111,14 @@
   (doseq [analysis-type (analysis-types-for-run @db run-id)]
     (requests/fetch-json! db (str "data/plasmid-qc/" run-id "_" analysis-type "_plasmid_qc.json")
                           {:label (str "Plasmid QC for " run-id " (" analysis-type ")")
-                           :valid? records?
+                           :valid? (comp records? unnest-records)
                            :optional? true
                            :tags {:kind :plasmid-qc :run-id run-id}
-                           :on-success #(swap! db assoc-in [:plasmid-qc run-id analysis-type] %)})))
+                           :on-success (fn [body]
+                                         (when (nested-records? body)
+                                           (js/console.warn "Plasmid QC file for" run-id analysis-type
+                                                            "is a nested list; flattening it (see unnest-records)."))
+                                         (swap! db assoc-in [:plasmid-qc run-id analysis-type] (unnest-records body)))})))
 
 ;; Event handlers
 

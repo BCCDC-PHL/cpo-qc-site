@@ -53,3 +53,16 @@
          (core/qc-no-rows-message {:selected-run-ids ["R1"]} "plasmid QC")))
   (is (= "Sequencing runs couldn't be loaded (see the message above)"
          (core/runs-no-rows-message {:requests {"data/sequencing_runs.json" {:status :error}}}))))
+
+(deftest unnest-records-test
+  (testing "a list wrapped in a list is flattened one level"
+    (is (= [{:a 1} {:a 2}] (core/unnest-records [[{:a 1} {:a 2}]]))))
+  (testing "several inner lists are joined in order"
+    (is (= [{:a 1} {:a 2} {:a 3}] (core/unnest-records [[{:a 1}] [{:a 2} {:a 3}]]))))
+  (testing "already-flat and empty lists are unchanged"
+    (is (= [{:a 1}] (core/unnest-records [{:a 1}])))
+    (is (= [] (core/unnest-records []))))
+  (testing "only one level is flattened, so deeper nesting still fails validation"
+    (is (not (core/records? (core/unnest-records [[[{:a 1}]]])))))
+  (testing "mixed lists and maps are left alone (and fail validation)"
+    (is (not (core/records? (core/unnest-records [[{:a 1}] {:a 2}]))))))
