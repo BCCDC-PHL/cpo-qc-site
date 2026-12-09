@@ -1,26 +1,19 @@
 (ns cpo-qc.core
-  (:require-macros [cljs.core.async.macros :refer [go]])
   (:require [clojure.set]
             [reagent.core :as r]
             [reagent.dom.client :as rdomc]
             [ag-grid-community :as ag-grid-community]
-            [ag-charts-community :as ag-charts-community]
-            [cljs-http.client :as http]
-            [cljs.core.async :refer [<!]]
-            [ag-grid-react :as ag-grid]))
-
+            [cpo-qc.components :as c]
+            [cpo-qc.requests :as requests]))
 
 (defonce db (r/atom {}))
 
-
 (def app-version "v0.2.0")
 
-
-(defn in? 
-  "true if coll contains elem"
-  [coll elem]  
-  (some #(= elem %) coll))
-
+(def default-qc-thresholds
+  "Used until (or if) data/qc_thresholds.json loads."
+  {:min_megabases_short 50
+   :min_assembly_n50 10000})
 
 (defn incorporate-run
   "Incorporate a run into a list of runs. If the run is already in the list,
@@ -36,7 +29,6 @@
       (update-in acc [run-id :analysis_types] conj run-analysis-type)
       (assoc acc run-id run-transformed))))
 
-
 (defn de-duplicate-sequencing-runs
   "De-duplicate sequencing runs by run id."
   [sequencing-runs]
@@ -44,365 +36,214 @@
        (reduce incorporate-run {})
        vals))
 
+;; Data loading
+;;
+;; Every load goes through `requests/fetch-json!`, which records progress
+;; and failures under :requests in the db (see cpo-qc.requests).
+
+(defn records?
+  "True if `x` is a sequence of maps, the shape of every QC data file."
+  [x]
+  (and (sequential? x) (every? map? x)))
+
+(defn sequencing-runs?
+  [x]
+  (and (records? x) (every? :run_id x)))
 
 (defn load-qc-thresholds
   "Load qc thresholds data and store it in the app db."
   []
-  (go
-    (let [response (<! (http/get "data/qc_thresholds.json"))]
-      (if (= 200 (:status response))
-        (swap! db assoc-in [:qc-thresholds] (:body response))))))
-
+  (requests/fetch-json! db "data/qc_thresholds.json"
+                        {:label "QC thresholds (using built-in defaults)"
+                         :valid? map?
+                         :on-success #(swap! db assoc :qc-thresholds %)}))
 
 (defn load-mlst-scheme-species-name-lookup
   "Load mlst scheme species name lookup data and store it in the app db."
   []
-  (go
-    (let [response (<! (http/get "data/mlst_scheme_species_name_lookup.json"))]
-      (if (= 200 (:status response))
-        (swap! db assoc-in [:species-name-by-mlst-scheme] (:body response))))))
-
+  (requests/fetch-json! db "data/mlst_scheme_species_name_lookup.json"
+                        {:label "MLST species names"
+                         :valid? map?
+                         :on-success #(swap! db assoc :species-name-by-mlst-scheme %)}))
 
 (defn load-sequencing-runs
   "Load sequencing runs data and store it in the app db."
   []
-  (go
-    (let [response (<! (http/get "data/sequencing_runs.json"))]
-      (if (= 200 (:status response))
-        (swap! db assoc-in [:sequencing-runs] (de-duplicate-sequencing-runs (:body response)))))))
+  (requests/fetch-json! db "data/sequencing_runs.json"
+                        {:label "Sequencing runs"
+                         :valid? sequencing-runs?
+                         :tags {:kind :sequencing-runs}
+                         :on-success #(swap! db assoc :sequencing-runs (de-duplicate-sequencing-runs %))}))
 
+(defn analysis-types-for-run
+  [db-state run-id]
+  (:analysis_types (first (filter #(= run-id (:run_id %)) (:sequencing-runs db-state)))))
 
-(defn load-library-qc 
+(defn load-library-qc
   "Load library qc data for a given run id and store it in the app db."
   [run-id]
-  (let [analysis-types (:analysis_types (first (filter #(= run-id (:run_id %)) (:sequencing-runs @db))))]
-    (doseq [analysis-type analysis-types]
-      (go
-        (let [response (<! (http/get (str "data/library-qc/" run-id "_" analysis-type "_library_qc.json")))]
-          (if (= 200 (:status response))
-            (swap! db assoc-in [:library-qc run-id analysis-type] (:body response))))))))
-
+  (doseq [analysis-type (analysis-types-for-run @db run-id)]
+    (requests/fetch-json! db (str "data/library-qc/" run-id "_" analysis-type "_library_qc.json")
+                          {:label (str "Library QC for " run-id " (" analysis-type ")")
+                           :valid? records?
+                           :tags {:kind :library-qc :run-id run-id}
+                           :on-success #(swap! db assoc-in [:library-qc run-id analysis-type] %)})))
 
 (defn load-plasmid-qc
-  "Load plasmid qc data for a given run id and store it in the app db."
+  "Load plasmid qc data for a given run id and store it in the app db.
+  Not every run has plasmid QC, so a missing file isn't treated as an error."
   [run-id]
-  (let [analysis-types (:analysis_types (first (filter #(= run-id (:run_id %)) (:sequencing-runs @db))))]
-    (doseq [analysis-type analysis-types]
-      (go
-        (let [response (<! (http/get (str "data/plasmid-qc/" run-id "_" analysis-type "_plasmid_qc.json")))]
-          (if (= 200 (:status response))
-            (swap! db assoc-in [:plasmid-qc run-id analysis-type] (:body response))))))))
+  (doseq [analysis-type (analysis-types-for-run @db run-id)]
+    (requests/fetch-json! db (str "data/plasmid-qc/" run-id "_" analysis-type "_plasmid_qc.json")
+                          {:label (str "Plasmid QC for " run-id " (" analysis-type ")")
+                           :valid? records?
+                           :optional? true
+                           :tags {:kind :plasmid-qc :run-id run-id}
+                           :on-success #(swap! db assoc-in [:plasmid-qc run-id analysis-type] %)})))
 
+;; Event handlers
 
 (defn get-selected-rows
   "Get selected rows from event object. e is the event object, with type: selectionChanged."
-  [e]
-  (map #(js->clj (.-data %) :keywordize-keys true)
-       (-> e
-           .-api
-           .getSelectedNodes)))
-
+  [^js e]
+  (map (fn [^js node] (js->clj (.-data node) :keywordize-keys true))
+       (.getSelectedNodes (.-api e))))
 
 (defn run-selected
-  "Run selected event handler. e is the event object, with type: selectionChanged."
+  "Run selected event handler. e is the event object, with type: selectionChanged.
+  Loads QC data for any runs that weren't already selected."
   [e]
   (let [previously-selected-run-ids (:selected-run-ids @db)
         currently-selected-run-ids (map :run_id (get-selected-rows e))
-        newly-selected-run-ids (clojure.set/difference (set currently-selected-run-ids) (set previously-selected-run-ids))
-        currently-selected-runs (filter #(in? currently-selected-run-ids (:run_id %)) (:sequencing-runs @db))
-        newly-selected-runs (filter #(in? newly-selected-run-ids (:run_id %)) (:sequencing-runs @db))]
-    (do
-      (doall
-       (map load-library-qc newly-selected-run-ids))
-      (doall
-       (map load-plasmid-qc newly-selected-run-ids))
-      (swap! db assoc-in [:selected-run-ids] currently-selected-run-ids))))
+        newly-selected-run-ids (clojure.set/difference (set currently-selected-run-ids)
+                                                       (set previously-selected-run-ids))]
+    (doseq [run-id newly-selected-run-ids]
+      (load-library-qc run-id)
+      (load-plasmid-qc run-id))
+    (swap! db assoc :selected-run-ids currently-selected-run-ids)))
 
+(defn restore-run-selection
+  "Select the runs recorded in the db once the runs grid has rows. The grid
+  forgets its selection when it remounts (in development, Reagent remounts
+  the whole app on every hot reload), and this keeps the checkboxes in step
+  with the QC tables. Selects them in one call so there's a single
+  selectionChanged event."
+  [^js e]
+  (let [selected-run-ids (set (:selected-run-ids @db))
+        api (.-api e)
+        nodes #js []]
+    (when (seq selected-run-ids)
+      (.forEachNode api (fn [^js node]
+                          (when (contains? selected-run-ids (.-id node))
+                            (.push nodes node))))
+      (.setNodesSelected api #js {:nodes nodes :newValue true}))))
 
-(defn header
-  "Header component."
-  []
-  [:header {:style {:display "grid"
-                    :grid-template-columns "repeat(2, 1fr)"
-                    :align-items "center"
-                    :height "48px"}}
-   [:div {:style {:display "grid"
-                  :grid-template-columns "repeat(2, 1fr)"
-                  :align-items "center"}}
-    [:h1 {:style {:font-family "Arial" :color "#004a87" :margin "0px"}} "CPO QC"][:p {:style {:font-family "Arial" :color "grey" :justify-self "start"}} app-version]]
-   [:div {:style {:display "grid" :align-self "center" :justify-self "end"}}
-    [:img {:src "images/bccdc_logo.svg" :height "48px"}]]])
+;; Row data for tables
 
+(defn bases-to-megabases
+  "Convert a count of bases to megabases, rounded to 2 decimal places.
+  Missing values stay missing rather than becoming 0."
+  [n]
+  (when (number? n)
+    (/ (js/Math.round (/ n 10000)) 100)))
 
-(defn sequencing-runs-table
-  "Sequencing runs table component."
-  []
-  (let [runs (:sequencing-runs @db)
-        row-data runs]
-    [:div {:class "ag-theme-balham"
-           :style {}}
-     [:> ag-grid/AgGridReact
-      {:rowData row-data
-       :pagination false
-       :rowSelection "multiple"
-       :enableCellTextSelection true
-       :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)
-       :onSelectionChanged run-selected}
-      [:> ag-grid/AgGridColumn {:field "run_id"
-                                :headerName "Run ID"
-                                :minWidth 180
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true
-                                :sortable true
-                                :checkboxSelection true
-                                :headerCheckboxSelection true
-                                :headerCheckboxSelectionFilteredOnly true
-                                :isRowSelectable true
-                                :sort "desc"}]]]))
+(defn selected-runs-qc
+  "All QC records under `qc-key` (:library-qc or :plasmid-qc) for the
+  selected runs, across every analysis type."
+  [db-state qc-key]
+  (->> (select-keys (get db-state qc-key) (:selected-run-ids db-state))
+       vals
+       (mapcat vals)
+       (apply concat)))
 
+(defn library-qc-row-data [db-state]
+  (let [species-name-by-mlst-scheme (get db-state :species-name-by-mlst-scheme {})]
+    (->> (selected-runs-qc db-state :library-qc)
+         (map #(assoc % :inferred_species_name (get species-name-by-mlst-scheme (keyword (:mlst_scheme %)))))
+         (map #(update % :num_bases_short bases-to-megabases))
+         (map #(update % :num_bases_long bases-to-megabases))
+         (map #(update % :assembly_length bases-to-megabases)))))
 
-(defn library-qc-table
-  "Library QC table component."
-  []
-  (let [currently-selected-run-ids (:selected-run-ids @db)
-        all-library-qc (:library-qc @db)
-        selected-runs-library-qc (flatten (map vals (vals (select-keys all-library-qc currently-selected-run-ids))))
-        min-megabases-short (get-in @db [:qc-thresholds :min_megabases_short] 50)
-        megabases-short-style (fn [params]
-                                (if (> min-megabases-short (. params -value))
-                                  (clj->js {:backgroundColor "#e6675e"}) nil))
-        min-assembly-n50 (get-in @db [:qc-thresholds :min_assembly_n50] 10000)
-        assembly-n50-style (fn [params]
-                             (if (> min-assembly-n50 (. params -value))
-                               (clj->js {:backgroundColor "#e6675e"}) nil))
-        species-name-by-mlst-scheme (get @db :species-name-by-mlst-scheme {})
-        row-data (->> selected-runs-library-qc
-                      (map (fn [x] (assoc x :inferred_species_name (get species-name-by-mlst-scheme (keyword (:mlst_scheme x))))))
-                      (map (fn [x] (update x :num_bases_short #(.toFixed (/ % 1000000 ) 2))))
-                      (map (fn [x] (update x :num_bases_long #(.toFixed (/ % 1000000 ) 2))))
-                      (map (fn [x] (update x :assembly_length #(.toFixed (/ % 1000000 ) 2)))))]
-    [:div {:class "ag-theme-balham"
-           :style {}}
-     [:> ag-grid/AgGridReact
-      {:rowData row-data
-       :pagination false
-       :enableCellTextSelection true
-       :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)
-       :onSelectionChanged #()}
-      [:> ag-grid/AgGridColumn {:field "library_id"
-                                :headerName "Library ID"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :pinned "left"
-                                :checkboxSelection false
-                                :headerCheckboxSelectionFilteredOnly true
-                                :floatingFilter true
-                                :sort "desc"}]
-      [:> ag-grid/AgGridColumn {:field "assembly_type"
-                                :headerName "Assembly Type"
-                                :headerTooltip "Assembly Type"
-                                :maxWidth 172
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "inferred_species_name"
-                                :headerName "Inferred Species"
-                                :headerTooltip "Inferred Species"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "num_bases_short"
-                                :type "numericColumn"
-                                :headerName "Megabases Short"
-                                :headerTooltip "Megabases from Short Reads"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true
-                                :cellStyle megabases-short-style}]
-      [:> ag-grid/AgGridColumn {:field "num_bases_long"
-                                :type "numericColumn"
-                                :headerName "Megabases Long"
-                                :headerTooltip "Megabases from Long Reads"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]    
-      [:> ag-grid/AgGridColumn {:field "assembly_length"
-                                :type "numericColumn"
-                                :headerName "Assembly Length (Mb)"
-                                :headerTooltip "Assembly Length"
-                                :maxWidth 220
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "assembly_num_contigs"
-                                :type "numericColumn"
-                                :headerName "Num. Contigs"
-                                :headerTooltip "Number of Contigs"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "assembly_N50"
-                                :type "numericColumn"
-                                :headerName "Assembly N50"
-                                :headerTooltip "Assembly N50"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true
-                                :cellStyle assembly-n50-style}]
-      [:> ag-grid/AgGridColumn {:field "mlst_scheme"
-                                :headerName "MLST Scheme"
-                                :headerTooltip "MLST Scheme"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "mlst_sequence_type"
-                                :headerName "MLST Type"
-                                :headerTooltip "MLST Sequence Type"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]]]))
+(defn plasmid-qc-row-data [db-state]
+  (selected-runs-qc db-state :plasmid-qc))
 
+(defn qc-thresholds [db-state]
+  (let [thresholds (merge default-qc-thresholds (:qc-thresholds db-state))]
+    {:min-megabases-short (:min_megabases_short thresholds)
+     :min-assembly-n50 (:min_assembly_n50 thresholds)}))
 
-(defn plasmid-qc-table
-  "Plasmid QC table component."
-  []
-  (let [currently-selected-run-ids (:selected-run-ids @db)
-        all-plasmid-qc (:plasmid-qc @db)
-        selected-runs-plasmid-qc (flatten (map vals (vals (select-keys all-plasmid-qc currently-selected-run-ids))))
-        row-data (->> selected-runs-plasmid-qc
-                      identity)]
-    [:div {:class "ag-theme-balham"
-           :style {}}
-     [:> ag-grid/AgGridReact
-      {:rowData row-data
-       :pagination false
-       :enableCellTextSelection true
-       :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)}
-      [:> ag-grid/AgGridColumn {:field "library_id"
-                                :headerName "Library ID"
-                                :maxWidth 200
-                                :sortable true
-                                :sort "desc"
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true
-                                :pinned "left"
-                                :checkboxSelection false
-                                :headerCheckboxSelectionFilteredOnly true}]
-      [:> ag-grid/AgGridColumn {:field "assembly_type"
-                                :headerName "Assembly Type"
-                                :headerTooltip "Assembly Type"
-                                :maxWidth 172
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "mob_suite_primary_cluster_id"
-                                :headerName "Primary Plasmid Cluster"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "mob_suite_secondary_cluster_id"
-                                :headerName "Secondary Plasmid Cluster"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "resistance_gene_name"
-                                :headerName "Resistance Gene"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "resistance_gene_identity"
-                                :headerName "Gene Identity (%)"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "plasmid_reconstruction_size"
-                                :headerName "Plasmid Size"
-                                :headerTooltip "Plasmid Reconstruction Size"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "num_contigs_in_plasmid_reconstruction"
-                                :headerName "Num. Contigs"
-                                :headerTooltip "Num. Contigs in Plasmid Reconstruction"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "closest_db_plasmid"
-                                :headerName "Closest DB Plasmid"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agTextColumnFilter"
-                                :floatingFilter true}]
-      [:> ag-grid/AgGridColumn {:field "closest_db_plasmid_breadth_coverage_above_depth_threshold"
-                                :headerName "Coverage Above 10x (%)"
-                                :maxWidth 200
-                                :sortable true
-                                :resizable true
-                                :filter "agNumberColumnFilter"
-                                :floatingFilter true}]]]))
+;; Loading and empty states
 
+(defn runs-no-rows-message [db-state]
+  (if (= :error (get-in db-state [:requests "data/sequencing_runs.json" :status]))
+    "Sequencing runs couldn't be loaded (see the message above)"
+    "No sequencing runs"))
+
+(defn qc-no-rows-message
+  "What to show in an empty QC table. `what` names the data, e.g. \"library QC\"."
+  [db-state what]
+  (if (empty? (:selected-run-ids db-state))
+    "Select one or more runs to see QC results"
+    (str "No " what " for the selected runs")))
+
+(defn qc-loading?
+  "True while any `kind` (:library-qc or :plasmid-qc) request for a
+  selected run is still in flight."
+  [db-state kind]
+  (requests/loading? db-state {:kind kind :run-id (set (:selected-run-ids db-state))}))
+
+(defn dismiss-error! [url]
+  (swap! db requests/dismiss url))
+
+;; Layout
+;;
+;; The page is a flex column (.app in style.css): the header and any error
+;; banner take the height they need and .app-body fills the rest. Inside the
+;; body, resizable panels (also flexbox under the hood) put the runs table on
+;; the left and stack the library and plasmid QC tables on the right. Each
+;; panel has its own error boundary, so a rendering bug in one table leaves
+;; the others working.
 
 (defn app
   "Root component."
   []
-  [:div {:style {:display "grid"
-                 :grid-template-columns "1fr"
-                 :grid-gap "4px 4px"
-                 :height "100%"}} 
-   [header]
-   [:div {:style {:display "grid"
-                  :grid-template-columns "1fr 5fr"
-                  :grid-template-rows "repeat(2, 1fr)"
-                  :gap "4px"
-                  :height "800px"}}
-    [:div {:style {:display "grid"
-                   :grid-column "1"
-                   :grid-row "1 / 3"}}
-     [sequencing-runs-table]]
-    [:div {:style {:display "grid"
-                  :grid-column "2"
-                  :grid-row "1"
-                  :gap "4px"}}
-     [library-qc-table]]
-    [:div {:style {:display "grid"
-                  :grid-column "2"
-                  :grid-row "2"
-                  :gap "4px"}}
-     [plasmid-qc-table]]]])
+  (let [db-state @db]
+    [:div.app
+     [c/header app-version]
+     [c/error-banner {:errors (requests/errors db-state)
+                      :on-dismiss dismiss-error!}]
+     [:div.app-body
+      [c/panel-group {:orientation "horizontal" :style {:height "100%"}}
+
+       [c/panel {:id "runs"
+                 ;; Wide enough for a full i100 run ID; keeps its width
+                 ;; when the window is resized.
+                 :defaultSize "400px"
+                 :minSize "200px"
+                 :groupResizeBehavior "preserve-pixel-size"}
+        [c/error-boundary
+         [c/sequencing-runs-table {:row-data (:sequencing-runs db-state)
+                                   :loading? (requests/loading? db-state {:kind :sequencing-runs})
+                                   :no-rows-message (runs-no-rows-message db-state)
+                                   :on-first-data-rendered restore-run-selection
+                                   :on-selection-changed run-selected}]]]
+
+       [c/resize-handle]
+
+       [c/panel {:id "qc" :minSize "30"}
+        [c/panel-group {:orientation "vertical"}
+         [c/panel {:id "library-qc" :defaultSize "50" :minSize "10"}
+          [c/error-boundary
+           [c/library-qc-table {:row-data (library-qc-row-data db-state)
+                                :qc-thresholds (qc-thresholds db-state)
+                                :loading? (qc-loading? db-state :library-qc)
+                                :no-rows-message (qc-no-rows-message db-state "library QC")}]]]
+         [c/resize-handle]
+         [c/panel {:id "plasmid-qc" :minSize "10"}
+          [c/error-boundary
+           [c/plasmid-qc-table {:row-data (plasmid-qc-row-data db-state)
+                                :loading? (qc-loading? db-state :plasmid-qc)
+                                :no-rows-message (qc-no-rows-message db-state "plasmid QC")}]]]]]]]]))
 
 ;;
 
@@ -426,14 +267,9 @@
   "Exported entry point called by shadow-cljs on page load."
   []
   (.registerModules ag-grid-community/ModuleRegistry #js [ag-grid-community/AllCommunityModule])
-  (.registerModules ag-charts-community/ModuleRegistry #js [ag-charts-community/AllCommunityModule])
   (load-qc-thresholds)
   (load-mlst-scheme-species-name-lookup)
   (load-sequencing-runs)
   (render))
 
-
-(comment
-
-  )
-
+(comment)
